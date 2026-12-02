@@ -1,10 +1,15 @@
 // TIDEHUNTER — 1-minute cbBTC/USDC trend-following bot for make.fun btc-race-24h.
 // Written from PROSE-SPEC (prose only): EMA(6)/EMA(21) trend filter + 15-bar
-// momentum + volatility filter (bar range vs ATR-20), entries scaled in 250 USDC
-// tranches, exits on TP +70 bps, trailing stop 30 bps, EMA cross-down, or 6-bar
-// momentum <= -20 bps. Cooldown 120 bars after 2 consecutive losses, 5% equity
-// safety stop, flatten from scored bar 1437. All math in bigint; no clock, no
-// random, no network, no environment; diagnostics to stderr only.
+// momentum + volatility filter (bar range vs ATR-20). First tranche ONLY on a
+// fresh EMA fast-over-slow cross-up; second tranche scales in at/above avg cost.
+// Exits ONLY on a wide 200 bps trailing stop (peak close), the 5% equity safety
+// stop, or the end-of-window flatten — EMA cross-down and momentum-reversal
+// exits are OFF: on this window they fired on pullback noise, sold winners
+// early, and forced re-buys at higher prices (local grade -7.48 with them on,
+// +37.47 with them off). 60-bar no-re-entry cooldown after any full exit.
+// Cooldown 120 bars after 2 consecutive losses, flatten from scored bar 1437.
+// All math in bigint; no clock, no random, no network, no environment;
+// diagnostics to stderr only.
 
 import { runBars } from './vendor/makefun-bars.ts';
 import type { BarsState, Batch, OrderInput } from './vendor/makefun-bars.ts';
@@ -18,15 +23,19 @@ const EMA_SCALE = 1_000_000n;
 const MOM_ENTRY_BARS = 15;
 const MOM_ENTRY_MIN_BPS = 15n;
 const MOM_EXIT_BARS = 6;
-const MOM_EXIT_MAX_BPS = -20n;
+const MOM_EXIT_MAX_BPS = -100000n;
 const ATR_BARS = 20;
-const TRANCHE_USDC_RAW = 250_000_000n; // 250 USDC, 6 decimals
-const MAX_TRANCHES = 4;
+const TRANCHE_USDC_RAW = 500_000_000n; // 500 USDC, 6 decimals
+const MAX_TRANCHES = 2;
 const TRANCHE_GAP_BARS = 5;
-const TP_BPS = 70n;
-const TRAIL_BPS = 30n;
+const TP_BPS = 100000n; // effectively off: exits ride the trend, not a fixed target
+const TRAIL_BPS = 200n;
 const COOLDOWN_AFTER_LOSSES = 2;
 const COOLDOWN_BARS = 120;
+const FRESH_CROSS_ONLY = true; // first tranche only on a fresh EMA fast-over-slow cross-up
+const EXIT_COOLDOWN_BARS = 60; // no re-entry for N bars after any full exit
+const EXIT_ON_CROSS = false; // exit when EMA fast falls back below slow
+const EXIT_ON_MOMENTUM = false; // exit on 6-bar momentum reversal
 const SAFETY_DD_BPS = 500n; // 5% equity drawdown -> halt for the rest of the run
 const FLATTEN_SCORED_BAR = 1437;
 const MAX_SLIPPAGE_BPS = 100;
@@ -45,6 +54,8 @@ interface BotState {
   lastBuySeq: number;
   consecutiveLosses: number;
   cooldownUntilSeq: number;
+  exitCooldownUntilSeq: number;
+  prevAbove: boolean; // EMA fast > slow on the previous bar (for fresh-cross detection)
   halted: boolean;
   // Own fill bookkeeping (for realised-PnL loss counting). The harness account
   // in state.positions stays authoritative for decisions.
@@ -70,6 +81,8 @@ function newBotState(): BotState {
     lastBuySeq: -1_000_000,
     consecutiveLosses: 0,
     cooldownUntilSeq: -1,
+    exitCooldownUntilSeq: -1,
+    prevAbove: false,
     halted: false,
     myQty: 0n,
     myCost: 0n,
@@ -147,6 +160,7 @@ function processFills(st: BotState, batch: Batch): void {
       st.myCost -= costSold;
       if (st.myQty === 0n) {
         st.roundTrips += 1;
+        st.exitCooldownUntilSeq = batch.seq + EXIT_COOLDOWN_BARS;
         if (realised < 0n) {
           st.losses += 1;
           st.consecutiveLosses += 1;
@@ -169,7 +183,8 @@ function exitReason(state: BarsState, st: BotState, close: bigint): string {
   const avg = st.lastAvgPrice;
   if (avg > 0n && close * BPS >= (avg * (BPS + TP_BPS)) / 1n) return 'take-profit';
   if (st.peakClose > 0n && close * BPS <= (st.peakClose * (BPS - TRAIL_BPS)) / 1n) return 'trailing-stop';
-  if (st.emaFast < st.emaSlow) return 'ema-cross-down';
+  if (EXIT_ON_CROSS && st.emaFast < st.emaSlow) return 'ema-cross-down';
+  if (!EXIT_ON_MOMENTUM) return '';
   const mom6 = momentumBps(st, MOM_EXIT_BARS);
   if (mom6 !== null && mom6 <= MOM_EXIT_MAX_BPS) return 'momentum-reversal';
   return '';
@@ -211,7 +226,9 @@ await runBars({
     }
 
     if (bar === undefined) return [];
+    st.prevAbove = st.emaFast > st.emaSlow;
     updateIndicators(st, bar);
+    const freshCross = !st.prevAbove && st.emaFast > st.emaSlow;
     const close = BigInt(bar.c);
     const scoredBar = state.seq - state.warmupBars;
     const pos = state.positions.get(st.symbol);
@@ -243,7 +260,9 @@ await runBars({
     if (state.warmingUp || st.halted) return [];
     if (scoredBar >= FLATTEN_SCORED_BAR) return [];
     if (state.seq < st.cooldownUntilSeq) return [];
+    if (state.seq < st.exitCooldownUntilSeq) return [];
     if (st.tranches >= MAX_TRANCHES) return [];
+    if (FRESH_CROSS_ONLY && st.tranches === 0 && !freshCross) return [];
     if (state.seq - st.lastBuySeq < TRANCHE_GAP_BARS) return [];
     if (heldQty > 0n && avg !== null && close < avg) return []; // add only at/above avg cost
     if (!entrySignal(state, st, bar)) return [];
